@@ -25,6 +25,11 @@
   .btn { font-family:'Press Start 2P',monospace; font-size:12px; padding:12px 24px; background:#ff6b6b; color:#fff; border:3px solid #fff; border-radius:6px; cursor:pointer; text-shadow:2px 2px 0 #900; box-shadow:4px 4px 0 #900; transition:transform .1s; animation:blink 1.2s infinite; }
   .btn:hover { transform:scale(1.05); background:#ff9f43; }
   .btn:active { transform:translate(2px,2px); box-shadow:2px 2px 0 #900; }
+  .time-select-wrap { display:flex; align-items:center; gap:10px; font-size:8px; color:#ffd700; }
+  #time-select {
+    font-family:'Press Start 2P',monospace; font-size:9px; color:#fff;
+    background:#1a0a2e; border:2px solid #ffd700; border-radius:6px; padding:8px;
+  }
   #hud { position:absolute; top:8px; left:0; right:0; display:flex; justify-content:space-between; padding:0 12px; pointer-events:none; z-index:10; }
   #hud.hidden { display:none; }
   .hud-item { font-size:9px; color:#ffd700; text-shadow:1px 1px 0 #000; background:#0008; padding:4px 8px; border-radius:4px; border:1px solid #ffd700; }
@@ -97,10 +102,20 @@
     <div class="tagline">
       🥟 Bao = +points &amp; +gras<br>
       🥗 Salade d'algues = régime forcé<br>
-      ⏱ 45 secondes chrono !
+      ⚡ Dash pour foncer sur les Baos !
+    </div>
+    <div class="time-select-wrap">
+      <label for="time-select">TEMPS</label>
+      <select id="time-select">
+        <option value="45" selected>45s</option>
+        <option value="60">60s</option>
+        <option value="90">90s</option>
+        <option value="120">120s</option>
+        <option value="inf">INFINI</option>
+      </select>
     </div>
     <button class="btn" onclick="startGame()">▶ JOUER</button>
-    <div style="font-size:7px;color:#555;margin-top:6px" id="ctrl-hint">← → bouger &nbsp;·&nbsp; ESPACE sauter</div>
+    <div style="font-size:7px;color:#555;margin-top:6px" id="ctrl-hint">← → bouger &nbsp;·&nbsp; ESPACE dash</div>
   </div>
 
   <!-- CANVAS -->
@@ -110,6 +125,7 @@
   <div id="hud" class="hidden">
     <div class="hud-item" id="hud-score">🥟 0 BAOS</div>
     <div class="hud-item" id="hud-time">⏱ 45s</div>
+    <div class="hud-item" id="hud-dash">⚡ READY</div>
     <div class="hud-item" id="hud-weight">⚖ 70 kg</div>
   </div>
 
@@ -119,7 +135,7 @@
   <!-- TOUCH CONTROLS -->
   <div id="touch-controls">
     <div class="touch-btn" id="touch-left">◀</div>
-    <div class="touch-btn" id="touch-jump">⬆</div>
+    <div class="touch-btn" id="touch-jump">⚡</div>
     <div class="touch-btn" id="touch-right">▶</div>
   </div>
 
@@ -170,6 +186,7 @@ function setupTouchControls(){
     tc.classList.add('visible');
     document.getElementById('ctrl-hint').textContent='Utilise les boutons ci-dessous !';
   }
+  if(touchControlsBound) return;
   const btnL=document.getElementById('touch-left');
   const btnR=document.getElementById('touch-right');
   const btnJ=document.getElementById('touch-jump');
@@ -182,12 +199,20 @@ function setupTouchControls(){
   hold(btnL,'ArrowLeft');
   hold(btnR,'ArrowRight');
   hold(btnJ,'Space');
+  touchControlsBound=true;
 }
 
 // ── CONSTANTS ──
 const W=480,H=640;
 const FLOOR_Y=H-80;
-const GAME_DURATION=45;
+const MIN_GAME_DURATION=45;
+const BASE_GAME_DURATION=45;
+const BASE_TOTAL_DROPS=70;
+const BAO_RATIO=50/70;
+const CYCLE_DROPS=10;
+const CYCLE_BAOS=7;
+const DASH_COOLDOWN=0.75;
+const INFINITE_TIER_SECONDS=25;
 const MARIO_BASE_W=52;
 const MARIO_BASE_H=140;
 // Image natural size: 336x1074
@@ -220,6 +245,8 @@ const RANKS=[
 ];
 
 let state={}, animId, lastTime=0, marioImg;
+let touchControlsBound=false;
+let selectedDuration=MIN_GAME_DURATION;
 
 // ── LOAD IMAGE ──
 function loadMario(){
@@ -235,10 +262,12 @@ function loadMario(){
 // ── START ──
 async function startGame(){
   await loadMario();
+  const selected=document.getElementById('time-select').value;
+  selectedDuration=selected==='inf' ? Infinity : Math.max(MIN_GAME_DURATION, Number(selected)||MIN_GAME_DURATION);
   ['title-screen','end-screen'].forEach(id=>document.getElementById(id).classList.add('hidden'));
   document.getElementById('gameCanvas').classList.remove('hidden');
   document.getElementById('hud').classList.remove('hidden');
-  document.getElementById('timer-bar-wrap').classList.remove('hidden');
+  document.getElementById('timer-bar-wrap').classList.toggle('hidden', !Number.isFinite(selectedDuration));
   if(isMobile()) document.getElementById('touch-controls').classList.add('visible');
   setupTouchControls();
   initState();
@@ -252,23 +281,70 @@ function restartGame(){
 }
 
 function initState(){
+  const finiteMode=Number.isFinite(selectedDuration);
+  const totalDrops=finiteMode ? Math.round(BASE_TOTAL_DROPS*(selectedDuration/BASE_GAME_DURATION)) : Infinity;
+  const baoCount=finiteMode ? Math.round(totalDrops*BAO_RATIO) : Infinity;
   state={
     mario:{
       x:W/2-MARIO_BASE_W/2, y:FLOOR_Y-MARIO_BASE_H,
       vx:0, vy:0, onGround:true,
       fatness:0,    // 0..1
       scaleH:1,     // height scale (grows slowly)
-      eating:0, hurt:0, facingLeft:false,
+      eating:0, hurt:0, facingLeft:false, dashTimer:0, dashCd:0, dashDir:1,
     },
     items:[], particles:[], floatTexts:[],
     score:0, algues:0, weight:70,
-    timeLeft:GAME_DURATION, running:true,
-    keys:{}, spawnTimer:0, spawnInterval:1.2,
+    timeLeft:finiteMode?selectedDuration:Infinity, elapsed:0, running:true, finiteMode,
+    keys:{}, dashHeld:false, spawnTimer:0, spawnIndex:0,
+    dropInterval:finiteMode?(selectedDuration/Math.max(1,totalDrops)):(BASE_GAME_DURATION/BASE_TOTAL_DROPS),
+    totalDrops, totalBao:baoCount, maxScore:finiteMode?baoCount:Infinity, difficultyTier:0,
+    spawnPlan:finiteMode?buildSpawnPlan(totalDrops,baoCount):buildInfinitePlan(0),
     msgTimer:0, bgScroll:0,
   };
-  document.onkeydown=e=>{ state.keys[e.code]=true; };
-  document.onkeyup=e=>{ state.keys[e.code]=false; };
+  const gameKeys=['ArrowLeft','ArrowRight','ArrowUp','Space','KeyA','KeyD','KeyW'];
+  document.onkeydown=e=>{
+    if(gameKeys.includes(e.code)) e.preventDefault();
+    state.keys[e.code]=true;
+  };
+  document.onkeyup=e=>{
+    if(gameKeys.includes(e.code)) e.preventDefault();
+    state.keys[e.code]=false;
+  };
   updateHUD();
+}
+
+function buildSpawnPlan(totalDrops,baoCount){
+  const phaseWeights=[1.2,1.05,0.9,0.75,0.6];
+  const phaseCount=phaseWeights.length;
+  const basePhase=Math.floor(totalDrops/phaseCount);
+  const remPhase=totalDrops%phaseCount;
+  const phaseSizes=Array.from({length:phaseCount},(_,i)=>basePhase+(i<remPhase?1:0));
+  const totalWeight=phaseWeights.reduce((a,b)=>a+b,0);
+  const targetBao=phaseWeights.map(w=>Math.floor((w/totalWeight)*baoCount));
+  let left=baoCount-targetBao.reduce((a,b)=>a+b,0);
+  for(let i=0;left>0;i=(i+1)%phaseCount){ targetBao[i]++; left--; }
+
+  const plan=[];
+  for(let i=0;i<phaseCount;i++){
+    const chunkBao=Math.min(targetBao[i],phaseSizes[i]);
+    const chunk=[
+      ...Array(chunkBao).fill('bao'),
+      ...Array(Math.max(0,phaseSizes[i]-chunkBao)).fill('algue'),
+    ];
+    for(let j=chunk.length-1;j>0;j--){
+      const k=Math.floor(Math.random()*(j+1));
+      [chunk[j],chunk[k]]=[chunk[k],chunk[j]];
+    }
+    plan.push(...chunk);
+  }
+  return plan;
+}
+
+function buildInfinitePlan(tier){
+  const drops=CYCLE_DROPS;
+  const baoRatio=Math.max(0.35,(CYCLE_BAOS/CYCLE_DROPS)-tier*0.06);
+  const baos=Math.round(drops*baoRatio);
+  return buildSpawnPlan(drops,baos);
 }
 
 // ── MARIO DIMENSIONS ──
@@ -281,13 +357,15 @@ function marioH(fat){
 }
 
 // ── SPAWN ──
-function spawnItem(){
-  const isBao=Math.random()<0.70;
+function spawnItem(type){
+  const isBao=type==='bao';
   const sz=isBao?38:30;
+  const speedBoost=state.finiteMode ? (state.elapsed/BASE_GAME_DURATION) : (state.elapsed/55);
+  const difficultyBoost=state.finiteMode ? (1+(state.spawnIndex/Math.max(1,state.totalDrops))*0.8) : (1+state.difficultyTier*0.15);
   state.items.push({
     x:Math.random()*(W-sz-20)+10, y:-sz,
     w:sz, h:sz,
-    vy:2+Math.random()*2+(GAME_DURATION-state.timeLeft)*0.015,
+    vy:(2+Math.random()*2+speedBoost*0.9)*difficultyBoost,
     type:isBao?'bao':'algue',
     rot:Math.random()*Math.PI*2, rotV:(Math.random()-.5)*.1,
     alive:true,
@@ -315,10 +393,13 @@ function showMsg(txt){
 
 // ── HUD ──
 function updateHUD(){
-  document.getElementById('hud-score').textContent=`🥟 ${state.score} BAOS`;
-  document.getElementById('hud-time').textContent=`⏱ ${Math.ceil(state.timeLeft)}s`;
+  document.getElementById('hud-score').textContent=state.finiteMode?`🥟 ${state.score}/${state.maxScore} BAOS`:`🥟 ${state.score} BAOS`;
+  document.getElementById('hud-time').textContent=state.finiteMode?`⏱ ${Math.ceil(state.timeLeft)}s`:`⏱ ∞ (${Math.floor(state.elapsed)}s)`;
+  const cdPct=Math.max(0,Math.min(1,1-(state.mario.dashCd/DASH_COOLDOWN)));
+  document.getElementById('hud-dash').textContent=state.mario.dashCd<=0?'⚡ READY':`⚡ ${Math.round(cdPct*100)}%`;
   document.getElementById('hud-weight').textContent=`⚖ ${state.weight.toFixed(1)} kg`;
-  const pct=(state.timeLeft/GAME_DURATION)*100;
+  if(!state.finiteMode) return;
+  const pct=(state.timeLeft/selectedDuration)*100;
   const bar=document.getElementById('timer-bar');
   bar.style.width=pct+'%';
   bar.style.background=pct<25?'#ff6b6b':pct<50?'#ff9f43':'#ffd700';
@@ -336,31 +417,48 @@ function loop(ts){
 // ── UPDATE ──
 function update(dt){
   const m=state.mario;
-  state.timeLeft-=dt;
-  if(state.timeLeft<=0){
-    state.timeLeft=0; state.running=false;
-    updateHUD();
-    setTimeout(showEndScreen,800);
-    return;
+  state.elapsed+=dt;
+  if(state.finiteMode){
+    state.timeLeft-=dt;
+    if(state.timeLeft<=0){
+      state.timeLeft=0; state.running=false;
+      updateHUD();
+      setTimeout(showEndScreen,800);
+      return;
+    }
   }
 
   // Warn
-  const prev=Math.ceil(state.timeLeft+dt), cur=Math.ceil(state.timeLeft);
-  if(prev===11&&cur===10) showMsg("⏱ 10 secondes restantes !");
-  if(prev===6&&cur===5)   showMsg("🔥 5 secondes ! Allez !");
+  if(state.finiteMode){
+    const prev=Math.ceil(state.timeLeft+dt), cur=Math.ceil(state.timeLeft);
+    if(prev===11&&cur===10) showMsg("⏱ 10 secondes restantes !");
+    if(prev===6&&cur===5)   showMsg("🔥 5 secondes ! Allez !");
+  }
 
   if(state.msgTimer>0){ state.msgTimer-=dt; if(state.msgTimer<=0) document.getElementById('msg').style.display='none'; }
 
   // Controls
   const spd=200+m.fatness*40;
-  m.vx=0;
-  if(state.keys['ArrowLeft']||state.keys['KeyA']){ m.vx=-spd; m.facingLeft=true; }
-  if(state.keys['ArrowRight']||state.keys['KeyD']){ m.vx=spd; m.facingLeft=false; }
-  if((state.keys['ArrowUp']||state.keys['Space']||state.keys['KeyW'])&&m.onGround){
-    m.vy=-12-m.fatness*2; m.onGround=false;
+  const dashHeld=!!(state.keys['ArrowUp']||state.keys['Space']||state.keys['KeyW']);
+  if(dashHeld&&!state.dashHeld&&m.dashCd<=0){
+    const moveDir=state.keys['ArrowLeft']||state.keys['KeyA']?-1:state.keys['ArrowRight']||state.keys['KeyD']?1:0;
+    m.dashDir=moveDir!==0?moveDir:(m.facingLeft?-1:1);
+    m.dashTimer=.14;
+    m.dashCd=DASH_COOLDOWN;
+    m.eating=Math.max(m.eating,.16);
+    showMsg("⚡ DASH !");
   }
+  state.dashHeld=dashHeld;
+  m.vx=0;
+  if(m.dashTimer>0){
+    m.vx=(spd*3.2)*m.dashDir;
+    m.dashTimer-=dt;
+  } else {
+    if(state.keys['ArrowLeft']||state.keys['KeyA']){ m.vx=-spd; m.facingLeft=true; }
+    if(state.keys['ArrowRight']||state.keys['KeyD']){ m.vx=spd; m.facingLeft=false; }
+  }
+  m.dashCd=Math.max(0,m.dashCd-dt);
 
-  m.vy+=0.5*60*dt;
   m.x+=m.vx*dt; m.y+=m.vy*dt;
 
   const mW=marioW(m.fatness), mH=marioH(m.fatness);
@@ -373,10 +471,16 @@ function update(dt){
 
   // Spawn
   state.spawnTimer+=dt;
-  if(state.spawnTimer>=state.spawnInterval){
-    state.spawnTimer=0;
-    state.spawnInterval=Math.max(.45,1.2-(GAME_DURATION-state.timeLeft)*.012);
-    spawnItem();
+  while(state.spawnTimer>=state.dropInterval){
+    state.spawnTimer-=state.dropInterval;
+    if(state.finiteMode && state.spawnIndex>=state.totalDrops) break;
+    if(!state.finiteMode && state.spawnIndex>=state.spawnPlan.length){
+      state.difficultyTier=Math.floor(state.elapsed/INFINITE_TIER_SECONDS);
+      state.spawnIndex=0;
+      state.spawnPlan=buildInfinitePlan(state.difficultyTier);
+    }
+    spawnItem(state.spawnPlan[state.spawnIndex]);
+    state.spawnIndex++;
   }
 
   // Items
@@ -580,7 +684,8 @@ function showEndScreen(){
   document.getElementById('end-emoji').textContent=rank.emoji;
   document.getElementById('final-rank').textContent=rank.msg;
   document.getElementById('score-breakdown').innerHTML=
-    `🥟 Baos mangés : ${state.score}<br>`+
+    `🥟 Score : ${state.score}${state.finiteMode?` / ${state.maxScore}`:' (∞ mode)'}<br>`+
+    `🏁 Score max faisable : ${state.finiteMode?state.maxScore:'∞'}<br>`+
     `🥗 Salades subies : ${state.algues}<br>`+
     `⚖ Poids final : ${w} kg<br>`+
     `📈 Gain : +${(state.weight-70).toFixed(1)} kg`;
